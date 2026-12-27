@@ -1,5 +1,6 @@
 // 文本文件托管：管理面板 + 固定链接。
-// 需要：D1 绑定名 DB；面板由 Cloudflare Access (Zero Trust) 保护。
+// 需要：D1 绑定名 DB；变量 TEAM_DOMAIN、ACCESS_AUD（见 wrangler.toml）；
+// 面板由 Cloudflare Access (Zero Trust) 保护，Worker 会再校验 Access 签发的 JWT。
 
 const MAX_BYTES = 1_000_000;
 const NAME_RE = /^(?!\.)[\p{L}\p{N}._ -]{1,100}$/u;
@@ -21,7 +22,7 @@ export default {
     }
 
     // 以下全部需要通过 Cloudflare Access；没经过 Access 的请求一律拒绝
-    if (!ctx.access) return text("需要通过 Cloudflare Access 访问", 403);
+    if (!(await verifyAccess(request, env))) return text("需要通过 Cloudflare Access 访问", 403);
     // 拒绝跨站发起的写操作
     const origin = request.headers.get("Origin");
     if (request.method !== "GET" && origin && origin !== url.origin) return text("Forbidden", 403);
@@ -76,6 +77,45 @@ export default {
     return text("Method not allowed", 405);
   },
 };
+
+// 校验 Access 注入的 Cf-Access-Jwt-Assertion：RS256 签名、iss、aud、exp/nbf。
+// 本地调试：在 .dev.vars 写 DEV_SKIP_ACCESS=1 跳过（不要部署到线上）。
+let certCache = { at: 0, keys: [] };
+
+async function accessKeys(env) {
+  if (Date.now() - certCache.at < 3600_000 && certCache.keys.length) return certCache.keys;
+  const res = await fetch(`https://${env.TEAM_DOMAIN}/cdn-cgi/access/certs`);
+  if (!res.ok) throw new Error("certs " + res.status);
+  certCache = { at: Date.now(), keys: (await res.json()).keys || [] };
+  return certCache.keys;
+}
+
+const b64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+async function verifyAccess(request, env) {
+  if (env.DEV_SKIP_ACCESS === "1") return true;
+  if (!env.TEAM_DOMAIN || !env.ACCESS_AUD) return false;
+  const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
+  const seg = jwt && jwt.split(".");
+  if (!seg || seg.length !== 3) return false;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(b64(seg[0])));
+    const payload = JSON.parse(new TextDecoder().decode(b64(seg[1])));
+    if (header.alg !== "RS256") return false;
+    let jwk = (await accessKeys(env)).find((k) => k.kid === header.kid);
+    if (!jwk) { certCache.at = 0; jwk = (await accessKeys(env)).find((k) => k.kid === header.kid); }
+    if (!jwk) return false;
+    const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64(seg[2]), new TextEncoder().encode(seg[0] + "." + seg[1]));
+    if (!ok) return false;
+    const now = Date.now() / 1000;
+    const aud = [].concat(payload.aud || []);
+    return payload.iss === `https://${env.TEAM_DOMAIN}` && aud.includes(env.ACCESS_AUD) &&
+      payload.exp > now && (!payload.nbf || payload.nbf <= now + 30);
+  } catch {
+    return false;
+  }
+}
 
 async function init(env) {
   await env.DB.prepare(
