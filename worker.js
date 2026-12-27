@@ -1,12 +1,12 @@
 // 文本文件托管：管理面板 + 固定链接。
-// 需要：D1 绑定名 DB；Secret 变量 ADMIN_PASSWORD（用户名固定为 admin）。
+// 需要：D1 绑定名 DB；面板由 Cloudflare Access (Zero Trust) 保护。
 
 const MAX_BYTES = 1_000_000;
 const NAME_RE = /^(?!\.)[\p{L}\p{N}._ -]{1,100}$/u;
 const NO_CACHE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
 
@@ -20,14 +20,8 @@ export default {
       return row ? text(row.content, 200) : text("Not found", 404);
     }
 
-    // 以下全部需要登录
-    if (!env.ADMIN_PASSWORD) return text("请先设置 Secret：ADMIN_PASSWORD", 500);
-    if (!(await authorized(request, env.ADMIN_PASSWORD))) {
-      return new Response("Unauthorized", {
-        status: 401,
-        headers: { "WWW-Authenticate": 'Basic realm="files", charset="UTF-8"', ...NO_CACHE },
-      });
-    }
+    // 以下全部需要通过 Cloudflare Access；没经过 Access 的请求一律拒绝
+    if (!ctx.access) return text("需要通过 Cloudflare Access 访问", 403);
     // 拒绝跨站发起的写操作
     const origin = request.headers.get("Origin");
     if (request.method !== "GET" && origin && origin !== url.origin) return text("Forbidden", 403);
@@ -87,18 +81,6 @@ async function init(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, content TEXT NOT NULL, token TEXT NOT NULL, updated_at INTEGER NOT NULL)"
   ).run();
-}
-
-async function authorized(request, password) {
-  const header = request.headers.get("Authorization") || "";
-  if (!header.startsWith("Basic ")) return false;
-  let given;
-  try {
-    given = new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)));
-  } catch { return false; }
-  const hash = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  const [a, b] = (await Promise.all([hash(given), hash("admin:" + password)])).map((x) => new Uint8Array(x));
-  return a.reduce((diff, v, i) => diff | (v ^ b[i]), 0) === 0;
 }
 
 function newToken() {
