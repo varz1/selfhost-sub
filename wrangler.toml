@@ -2,7 +2,8 @@ name = "selfhost-sub"
 main = "worker.js"
 compatibility_date = "2026-10-01"
 
-# 不写 database_id：wrangler (>= 4.45) 部署时按名字查找 D1
+# D1 数据库
 [[d1_databases]]
 binding = "DB"
 database_name = "selfhost-sub"
+database_id = "862fb560-9d46-44e9-9cd9-5499cd64f46f"
